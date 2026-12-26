@@ -5,3 +5,4 @@ csv/
 plots/
 savedWeights/
 runs/
+.DS_Store
