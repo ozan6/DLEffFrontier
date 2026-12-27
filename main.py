@@ -12,6 +12,7 @@
 #   --scale-inputs      bring the network inputs (t, wealth, beta) to a similar size
 #                       (also needed together with --eval-only for weights of such a run)
 #   --betas 0 0.2 1     compute only these beta values (faster tests)
+#   --lr 0.001          learning rate at the start, it falls linearly to a tenth of it
 #   --seed 11           another seed for the training and the simulation; the market stays the same
 #
 # Every run writes into its own folder  runs/<timestamp>/  containing
@@ -71,7 +72,7 @@ WARIN_PRESETS = {
 
 
 def run_main(train, pathForWeights=None, quick=False, outputRoot="runs", preset=None,
-             scaleInputs=False, betas=None, runSeed=seed):
+             scaleInputs=False, betas=None, runSeed=seed, startLR=None):
     # Evaluation needs existing weights: stop right away instead of evaluating an untrained network
     if not train:
         if not pathForWeights:
@@ -155,6 +156,8 @@ def run_main(train, pathForWeights=None, quick=False, outputRoot="runs", preset=
     initialLR = 1E-2 / nbAssets
     if warin:
         initialLR = 1E-4
+    if startLR is not None:
+        initialLR = startLR
     finalLR = initialLR / 10
 
     # Network parameters
@@ -277,13 +280,18 @@ def parse_args():
                         help='scale the network inputs (t, wealth, beta) to a similar size')
     parser.add_argument('--betas', type=float, nargs='+', default=None,
                         help='compute only these beta values instead of the full list')
+    parser.add_argument('--lr', type=float, default=None,
+                        help='learning rate at the start, falls linearly to a tenth of it (default: depends on the setup)')
     parser.add_argument('--seed', type=int, default=seed,
                         help=f'seed of training and simulation, the market stays the same (default: {seed})')
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.lr is not None and args.lr <= 0:
+        parser.error('--lr must be positive')
+    return args
 
 
 if __name__ == "__main__":
     args = parse_args()
     run_main(train=args.eval_only is None, pathForWeights=args.eval_only,
              quick=args.quick, outputRoot=args.output_dir, preset=args.preset,
-             scaleInputs=args.scale_inputs, betas=args.betas, runSeed=args.seed)
+             scaleInputs=args.scale_inputs, betas=args.betas, runSeed=args.seed, startLR=args.lr)
