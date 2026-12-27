@@ -1,5 +1,6 @@
 # Reference check for a finished run of main.py: compare the frontier of the neural network with the frontier of
-# STATIC portfolios (constant weights over the whole horizon, only 2 assets, e.g. bank account + one risky asset).
+# STATIC portfolios (constant weights over the whole horizon). With 2 assets all mixes (1-w, w) are compared, with more
+# assets the mean-variance efficient ones (see efficient_mixes in optimal_benchmark.py).
 #
 # A constant mix (1-w, w) is a special case of the strategies the network can learn. For every beta the network should
 # therefore reach at least the same value  E - beta * CVaR  as the best constant mix. If it does not, the training is
@@ -22,6 +23,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import tensorflow as tf
 
+from optimal_benchmark import efficient_mixes, load_market
 from utils import get_asset_model
 
 
@@ -74,9 +76,6 @@ def main():
     frontier = np.loadtxt(runFolder / 'frontier.csv', delimiter=',', skiprows=1)
     betaList, expNN, cvarNN = frontier[:, 0], frontier[:, 1], frontier[:, 2]
 
-    if params['nbAssets'] != 2:
-        raise SystemExit('This script only supports 2 assets (constant mixes (1-w, w)).')
-
     tf.keras.utils.set_random_seed(params['seed'])
     tf.config.experimental.enable_op_determinism()
 
@@ -91,9 +90,15 @@ def main():
     dt = params['T'] / N
     percentile = params['percentile']
 
-    # Constant mixes: w = share of the second asset (the risky one)
+    # Constant mixes: w = share of the second asset (the risky one), or for more than 2 assets the position on the
+    # curve of efficient mixes (0 = lowest risk, 1 = highest drift)
     w = np.linspace(0., 1., args.mixes)
-    weights = np.column_stack([1. - w, w])
+    if nbAssets == 2:
+        weights = np.column_stack([1. - w, w])
+        mixName, mixLabel = 'best_static_share_risky', 'constant mixes (0% to 100% risky asset)'
+    else:
+        weights = efficient_mixes(*load_market(params), args.mixes)
+        mixName, mixLabel = 'best_static_position', 'constant mixes (mean-variance efficient)'
     print(f'Simulating {args.paths} paths for {args.mixes} constant mixes ...')
     finalValues = simulate_final_values(assetModel, weights, args.paths, N, dt)
 
@@ -111,12 +116,12 @@ def main():
     table = np.column_stack([betaList, valueNN, valueStatic, gain, w[bestMix], expNN, cvarNN,
                              expStatic[bestMix], cvarStatic[bestMix]])
     np.savetxt(runFolder / 'comparison_static_mixes.csv', table, delimiter=',', comments='',
-               header='beta,value_network,value_static,gain,best_static_share_risky,'
+               header=f'beta,value_network,value_static,gain,{mixName},'
                       'exp_network,cvar_network,exp_static,cvar_static')
 
     # Plot: frontier of both and the gain of the network over beta
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.8))
-    ax1.plot(cvarStatic, expStatic, color='grey', label='constant mixes (0% to 100% risky asset)')
+    ax1.plot(cvarStatic, expStatic, color='grey', label=mixLabel)
     ax1.plot(cvarStatic[bestMix], expStatic[bestMix], 'o', color='tab:orange', markersize=4,
              label='best constant mix per beta')
     ax1.plot(cvarNN, expNN, linestyle='dashed', marker='.', color='tab:blue', label='neural network')
@@ -140,7 +145,7 @@ def main():
     print(f'  minimum {gain.min():+.4f} (beta={betaList[gain.argmin()]:.4f}),  maximum {gain.max():+.4f} '
           f'(beta={betaList[gain.argmax()]:.4f}),  mean {gain.mean():+.4f}')
     print(f'  betas where the network is worse than the tolerance -{args.tol}: {worse.sum()} of {len(betaList)}')
-    print('  beta     network   static   gain   best share of risky asset')
+    print('  beta     network   static   gain   ' + mixName)
     for i in range(0, len(betaList), 3):
         print(f'  {betaList[i]:.4f}  {valueNN[i]:.4f}  {valueStatic[i]:.4f}  {gain[i]:+.4f}  {w[bestMix[i]]:.3f}')
     print(f'Written: {runFolder / "comparison_static_mixes.png"} and {runFolder / "comparison_static_mixes.csv"}')
