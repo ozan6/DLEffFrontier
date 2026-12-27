@@ -75,7 +75,7 @@ class MeanCVaROptimizer:
         self.optimizer.apply_gradients(zip(gradients, self.kerasModel.trainable_variables))
         return objFunc
 
-    def train(self, batchSize, numBatchDraws, numEpochs, weightsFolder):
+    def train(self, batchSize, numBatchDraws, numEpochs, weightsFolder, checkpointEvery=None):
         for epoch in range(numEpochs):
             start_time = time.time()
             for batchDraw in range(numBatchDraws):
@@ -86,6 +86,9 @@ class MeanCVaROptimizer:
             rtime = end_time - start_time
             print(f'Epoch {epoch} from overall {numEpochs} done in Time: {rtime}')
             self.linearDecrease(epoch, numEpochs)
+            # Long runs: keep the latest weights, so that an interruption does not lose everything
+            if checkpointEvery and (epoch + 1) % checkpointEvery == 0:
+                self.kerasModel.save_weights(os.path.join(weightsFolder, 'checkpoint.h5'))
         if isinstance(self.assetModel, BlackScholesModelWithBankAccount):
             pathForSavedWeights = f'{self.name}_batch={batchSize}_withRiskFreeRate={self.assetModel.r}.h5'
         else:

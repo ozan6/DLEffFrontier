@@ -5,6 +5,14 @@
 #   python main.py                        full training run
 #   python main.py --quick                small smoke test (about 15 seconds)
 #   python main.py --eval-only WEIGHTS    evaluate saved weights (.h5) without training
+#   python main.py --preset warin4        mean-CVaR test case of Warin with 4 assets (several hours)
+#   python main.py --preset warin20       the same with 20 assets (about four times as long)
+#
+# Options for experiments:
+#   --scale-inputs      bring the network inputs (t, wealth, beta) to a similar size
+#                       (also needed together with --eval-only for weights of such a run)
+#   --betas 0 0.2 1     compute only these beta values (faster tests)
+#   --seed 11           another seed for the training and the simulation; the market stays the same
 #
 # Every run writes into its own folder  runs/<timestamp>/  containing
 #   params.json   all parameters of the run (model, network, training, evaluation)
@@ -41,8 +49,29 @@ seed = 10
 # expectation and the frontier collapses to a single point.
 RISK_FREE_RATE = 0.09
 
+# Test cases of X. Warin, "Deep learning for efficient frontier calculation in finance" (arXiv 2101.02044),
+# sections 4 and 6.1: no bank account, all drifts are excess returns over the risk-free rate, T = 10 years, monthly
+# rebalancing. The correlation for 4 assets is the one printed in the paper. For 20 assets the paper only says
+# "random", so ours is random as well (fixed seed) and the results are not directly comparable to the paper.
+WARIN_PRESETS = {
+    'warin4': {
+        'mu': np.array([0.01, 0.0225, 0.035, 0.0475]),
+        'sigma': np.array([0.05, 0.1, 0.15, 0.2]),
+        'corr': np.array([[1., 0.805, -0.894, 0.59],
+                          [0.805, 1., -0.571, 0.473],
+                          [-0.894, -0.571, 1., -0.772],
+                          [0.59, 0.473, -0.772, 1.]]),
+    },
+    'warin20': {
+        'mu': 0.01 + np.arange(20) / 400,
+        'sigma': 0.05 + np.arange(20) / 100,
+        'corr': None,
+    },
+}
 
-def run_main(train, pathForWeights=None, quick=False, outputRoot="runs"):
+
+def run_main(train, pathForWeights=None, quick=False, outputRoot="runs", preset=None,
+             scaleInputs=False, betas=None, runSeed=seed):
     # Evaluation needs existing weights: stop right away instead of evaluating an untrained network
     if not train:
         if not pathForWeights:
@@ -51,13 +80,13 @@ def run_main(train, pathForWeights=None, quick=False, outputRoot="runs"):
             raise FileNotFoundError(f'Could not find the file you specified as pathForWeights: {pathForWeights}')
 
     # Fix the random numbers of Python, numpy and TensorFlow (simulation and weight initialization of Keras)
-    tf.keras.utils.set_random_seed(seed)
+    tf.keras.utils.set_random_seed(runSeed)
     # Same seed gives the same numbers: parallel computations are forced into a fixed order (slightly slower)
     tf.config.experimental.enable_op_determinism()
 
     # One folder per run, so that results of different runs never overwrite each other
     timestamp = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
-    runFolder = Path(outputRoot) / (timestamp + ('_quick' if quick else ''))
+    runFolder = Path(outputRoot) / (timestamp + (f'_{preset}' if preset else '') + ('_quick' if quick else ''))
     weightsFolder = runFolder / "savedWeights"
     plotFolder = runFolder / "plots"
     csvFolder = runFolder / "csv"
@@ -72,7 +101,8 @@ def run_main(train, pathForWeights=None, quick=False, outputRoot="runs"):
     ######################
 
     # Set the number of assets first and initialize
-    nbAssets = 2
+    warin = WARIN_PRESETS[preset] if preset else None
+    nbAssets = len(warin['mu']) if warin else 2
     S0 = np.ones(nbAssets)
 
     # Percentile for Conditional Value At Risk
@@ -82,7 +112,7 @@ def run_main(train, pathForWeights=None, quick=False, outputRoot="runs"):
     portValueInit = 1.
 
     # Set time horizon and rebalancing times (times for discretization as well)
-    T = 5  # 5 years
+    T = 10 if warin else 5  # years
     dt = 1. / 12  # each month
 
     ######################
@@ -92,7 +122,7 @@ def run_main(train, pathForWeights=None, quick=False, outputRoot="runs"):
     ######################
 
     # Set Bank Account
-    bankAccount = True
+    bankAccount = warin is None
 
     if bankAccount:
         nbRiskyAssets = nbAssets - 1
@@ -105,6 +135,13 @@ def run_main(train, pathForWeights=None, quick=False, outputRoot="runs"):
     corr = asset_model_utils.create_correlation_risky_assets(nbRiskyAssets, bankAccount, str(csvFolder), seed)
     mu = np.arange(nbRiskyAssets) / (nbRiskyAssets + 5 * 20) + 0.1
     sigma = 0.1 * np.arange(nbRiskyAssets) / nbRiskyAssets + 0.05
+    if warin:
+        mu, sigma = warin['mu'], warin['sigma']
+        if warin['corr'] is not None:
+            corr = warin['corr']
+            for file in csvFolder.glob('correlation_*.csv'):  # replace the random matrix written above
+                file.unlink()
+            np.savetxt(csvFolder / f'correlation_{preset}.csv', corr, fmt='%f')
 
     # Get asset model
     assetModel = get_asset_model(nbRiskyAssets, S0, mu, sigma, corr, bankAccount, r)
@@ -116,6 +153,8 @@ def run_main(train, pathForWeights=None, quick=False, outputRoot="runs"):
     ######################
 
     initialLR = 1E-2 / nbAssets
+    if warin:
+        initialLR = 1E-4
     finalLR = initialLR / 10
 
     # Network parameters
@@ -123,7 +162,7 @@ def run_main(train, pathForWeights=None, quick=False, outputRoot="runs"):
     nbNeurons = 10 + nbAssets
     nbLayer = 3
     layerSize = np.ones([nbLayer]) * nbNeurons
-    batchSize = 300
+    batchSize = 2000 if warin else 300  # the CVaR only uses the worst 5% of the batch
 
     if quick:
         # Small smoke test: checks that the whole chain (training, evaluation, plots) runs, results are not meaningful
@@ -136,18 +175,30 @@ def run_main(train, pathForWeights=None, quick=False, outputRoot="runs"):
         batchSizeEval = 6000
         simulationsPerBeta = 200
         numBatchDraws = 50
-        numEpochs = 50
+        numEpochs = 300 if warin else 50
         # Number of points on the Efficient Frontier
         nBeta = 40
 
-    betaList = np.square(np.arange(0., 1.3, 1.3 / nBeta))
+    if warin:
+        betaList = np.square(np.arange(nBeta) * 2. / nBeta)
+    else:
+        betaList = np.square(np.arange(0., 1.3, 1.3 / nBeta))
+
+    # Scaling of beta always refers to the full list, also if only some values are computed
+    betaMax = float(betaList.max())
+    if betas is not None:
+        betaList = np.array(sorted(betas), dtype=float)
+        nBeta = len(betaList)
+    inputScaling = (T, max(betaMax, float(betaList.max()))) if scaleInputs else None
 
     # Document all parameters of this run
     params = {
         'mode': 'train' if train else 'eval-only',
         'quick': quick,
+        'preset': preset,
         'pathForWeights': str(pathForWeights) if pathForWeights else None,
-        'seed': seed,
+        'seed': runSeed,
+        'inputScaling': inputScaling,
         'tensorflow': tf.__version__,
         'nbAssets': nbAssets,
         'bankAccount': bankAccount,
@@ -181,7 +232,8 @@ def run_main(train, pathForWeights=None, quick=False, outputRoot="runs"):
     # Create keras model
 
     ######################
-    kerasCreator = FeedForwardWithPositiveAndNormedWeightsCreator(nbAssets, layerSize, activationFunction)
+    kerasCreator = FeedForwardWithPositiveAndNormedWeightsCreator(nbAssets, layerSize, activationFunction,
+                                                                inputScaling=inputScaling)
     kerasModel = kerasCreator.create()
 
     if not train:
@@ -193,7 +245,8 @@ def run_main(train, pathForWeights=None, quick=False, outputRoot="runs"):
                                   T, dt, initialLR, finalLR)
 
     if train:
-        optimizer.train(batchSize, numBatchDraws, numEpochs, str(weightsFolder))
+        optimizer.train(batchSize, numBatchDraws, numEpochs, str(weightsFolder),
+                        checkpointEvery=10 if warin else None)
 
     expOpt, cVaROpt, optimList = evaluate_optimizer(optimizer, batchSizeEval, simulationsPerBeta)
 
@@ -217,10 +270,20 @@ def parse_args():
                         help='do not train, load the given weights file (.h5) and only evaluate')
     parser.add_argument('--output-dir', default='runs',
                         help='folder in which a new subfolder per run is created (default: runs)')
+    parser.add_argument('--preset', choices=sorted(WARIN_PRESETS), default=None,
+                        help='test case of Warin (arXiv 2101.02044) instead of the default setup; '
+                             'also needed together with --eval-only for weights of such a run')
+    parser.add_argument('--scale-inputs', action='store_true',
+                        help='scale the network inputs (t, wealth, beta) to a similar size')
+    parser.add_argument('--betas', type=float, nargs='+', default=None,
+                        help='compute only these beta values instead of the full list')
+    parser.add_argument('--seed', type=int, default=seed,
+                        help=f'seed of training and simulation, the market stays the same (default: {seed})')
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
     run_main(train=args.eval_only is None, pathForWeights=args.eval_only,
-             quick=args.quick, outputRoot=args.output_dir)
+             quick=args.quick, outputRoot=args.output_dir, preset=args.preset,
+             scaleInputs=args.scale_inputs, betas=args.betas, runSeed=args.seed)
